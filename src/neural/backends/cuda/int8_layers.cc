@@ -201,7 +201,13 @@ void Int8Body::Eval(int N, half* x, half* input, half* scratch, half* buffer1,
              scratch + at * 64 * c_, buffer2 + at * 64 * c_,
              reinterpret_cast<char*>(input) + at * workspace, cublas, stream);
   };
-  part(0, N, cublas, stream);
+  const int step = 128 / std::gcd(heads_, 128);
+  const int first = DivUp(N / 2, step) * step;
+  if (N < 16 || first >= N || calibrating_) {
+    return part(0, N, cublas, stream);
+  }
+  part(0, first, cublas, stream);
+  part(first, N - first, cublas, stream);
 }
 
 // Every INT8 tensor is written by the kernel that computes its values. Where
