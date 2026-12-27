@@ -1429,7 +1429,12 @@ class CudaNetwork : public Network {
 #endif
     if (wdl_) {
 #if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
-      ReportCUDAErrors(cudaEventSynchronize(io->wdl_download_done_event_));
+      const auto status = cudaEventSynchronize(io->wdl_download_done_event_);
+      if (status != cudaSuccess) {
+        CERR << "CUDA WDL sync: requested_batch=" << batchSize
+             << " eval_batch=" << std::max(batchSize, min_batch_size_);
+      }
+      ReportCUDAErrors(status);
 #endif
       // Value softmax done cpu side.
       for (int i = 0; i < batchSize; i++) {
@@ -1719,16 +1724,15 @@ template <typename DataType>
 void CudaNetworkComputation<DataType>::ComputeBlocking() {
   LCTRACE_FUNCTION_SCOPE;
   if (GetBatchSize() == 0) return;
+  std::unique_lock<std::mutex> lock = network_->LockEval();
   if (inputs_outputs_->cuda_graphs_[GetBatchSize() - 1]) {
-    std::unique_lock<std::mutex> lock = network_->LockEval();
     network_->GraphLaunch(inputs_outputs_.get(), GetBatchSize());
   } else {
-    std::unique_lock<std::mutex> lock = network_->LockEval();
 #if !CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
     network_->UploadInputs(inputs_outputs_.get(), GetBatchSize());
 #endif
     network_->forwardEval(inputs_outputs_.get(), GetBatchSize());
-    CaptureGraph(std::move(lock));
+    CaptureGraph();
   }
   network_->finishEval(inputs_outputs_.get(), GetBatchSize());
 }
