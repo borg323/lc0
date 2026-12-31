@@ -50,6 +50,7 @@
 #include "neural/onnx/converter.h"
 #include "neural/shared_params.h"
 #include "onnxruntime_cxx_api.h"
+#include "proto/backend_cache.pb.h"
 #include "proto/onnx.pb.h"
 #include "utils/bf16_utils.h"
 #include "utils/bititer.h"
@@ -230,6 +231,7 @@ class OnnxNetwork final : public Network {
  private:
   std::mutex inputs_outputs_lock_;
   std::list<std::unique_ptr<InputsOutputs>> free_inputs_outputs_;
+  std::vector<pblczero::OnnxTrtCache> trt_cache_;
 };
 
 InputsOutputs::InputsOutputs(OnnxNetwork* network)
@@ -972,7 +974,7 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
   const bool is_ep_context = IsEpContext(file);
   std::vector<int> ep_context_idx;
 
-  if(is_ep_context && provider != OnnxProvider::TRT){
+  if (is_ep_context && provider != OnnxProvider::TRT) {
     throw Exception(
       "This network contains an embedded TensorRT engine and can only be "
       "loaded with the onnx-trt backend.");
@@ -986,13 +988,17 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
 
     for (size_t i = 0; i < file.backend_cache_size(); i++) {
       const auto& ctx = file.backend_cache(i);
+      if (!ctx.has_id() || !ctx.has_val()) continue;
       if (ctx.has_id() && ctx.id() != "onnx-trt") continue;
+      pblczero::OnnxTrtCache& cache = trt_cache_.emplace_back();
+      cache.ParseFromString(ctx.val());
+      if (!cache.has_context_model()) continue;
       stored_steps++;
-      ep_context_idx.emplace_back(i);
-      if (ctx.has_x() && ctx.x() < stored_batch_size)
-        stored_batch_size = ctx.x();
-      if (ctx.has_y() && ctx.y() < stored_min_batch_size)
-        stored_min_batch_size = ctx.y();
+      ep_context_idx.emplace_back(trt_cache_.size() - 1);
+      if (cache.has_batch() && cache.batch() < stored_batch_size)
+        stored_batch_size = cache.batch();
+      if (cache.has_min_batch() && cache.min_batch() < stored_min_batch_size)
+        stored_min_batch_size = cache.min_batch();
     }
 
     if (stored_batch_size != requested_batch_size ||
@@ -1071,7 +1077,7 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
   bool multi_step_embedded = IsEpContext(file);
   for (int step = 1; step <= steps_; step++) {
     std::string_view model =
-        multi_step_embedded ? file.backend_cache(ep_context_idx[step - 1]).val()
+        multi_step_embedded ? trt_cache_[ep_context_idx[step - 1]].context_model()
                             : std::string_view(file.onnx_model().model());
 
     session_.emplace_back(
@@ -1108,11 +1114,13 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
         }
         md_out->set_model(ctx);
       }
+      pblczero::OnnxTrtCache cache;
+      cache.set_batch(batch_size_ * step);
+      cache.set_min_batch(min_batch);
+      cache.set_context_model(ctx);
       auto ep_context = out.add_backend_cache();
       ep_context->set_id("onnx-trt");
-      ep_context->set_x(batch_size_ * step);
-      ep_context->set_y(min_batch);
-      ep_context->set_val(ctx);
+      ep_context->set_val(cache.OutputAsString());
     }
     WriteStringToGzFile(net_path, out.OutputAsString());
   }

@@ -123,6 +123,9 @@ files += onnx_pb
 files += gen.process('proto/hlo.proto',
   preserve_path_from : meson.current_source_dir())
 
+backend_cache_pb = gen.process('proto/backend_cache.proto',
+  preserve_path_from : meson.current_source_dir())
+
 if get_option('lc0ex-runtime')
   files += gen.process('proto/lc0ex.proto',
     preserve_path_from : meson.current_source_dir())
@@ -1134,7 +1137,8 @@ if is_variable('hip_files')
 endif
 
 if is_variable('onnx_files')
-  onnxsl = static_library('onnx_backend', onnx_files + pb_files + onnx_pb,
+  onnxsl = static_library('onnx_backend',
+                          onnx_files + pb_files + onnx_pb + backend_cache_pb,
                           include_directories: onnx_includes + includes,
                           dependencies: onnx_deps, install: false,
                           build_by_default: false)

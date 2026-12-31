@@ -400,13 +400,10 @@ message OnnxModel {
   optional string output_err = 8;
 }
 
-// Backend can use these values in any way, except id that should be unique.
+// Backend can use val in any way after validating id.
 message BackendCache {
   optional string id = 1;
-  optional int32 x = 2;
-  optional int32 y = 3;
-  optional int32 z = 4;
-  optional bytes val = 5;
+  optional bytes val = 2;
 }
 
 message Net {
