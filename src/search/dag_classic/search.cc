@@ -39,6 +39,7 @@
 #include <sstream>
 #include <thread>
 
+#include "search/classic/prior_damping.h"
 #include "search/dag_classic/node.h"
 #include "utils/fastmath.h"
 #include "utils/random.h"
@@ -842,18 +843,6 @@ std::vector<EdgeAndNode> Search::GetBestChildrenNoTemperature(Node* parent,
         const auto b_rank = GetEdgeRank(b);
         if (a_rank != b_rank) return a_rank > b_rank;
 
-        // If both are terminal draws, try to make it shorter.
-        // Not safe to access IsTerminal if GetN is 0.
-        if (a_rank == kNonTerminal && a.GetN() != 0 && b.GetN() != 0 &&
-            a.IsTerminal() && b.IsTerminal()) {
-          if (a.IsTbTerminal() != b.IsTbTerminal()) {
-            // Prefer non-tablebase draws.
-            return a.IsTbTerminal() < b.IsTbTerminal();
-          }
-          // Prefer shorter draws.
-          return a.GetM(0.0f) < b.GetM(0.0f);
-        }
-
         // Neither is terminal, use standard rule.
         if (a_rank == kNonTerminal) {
           // Prefer largest playouts then eval then prior.
@@ -996,6 +985,8 @@ void Search::PopulateCommonIterationStats(classic::IterationStats* stats) {
   stats->batches_since_movestart = total_batches_;
   stats->average_depth = cum_depth_ / (total_playouts_ ? total_playouts_ : 1);
   stats->edge_n.clear();
+  stats->edge_wl.clear();
+  stats->edge_d.clear();
   stats->win_found = false;
   stats->may_resign = true;
   stats->num_losing_edges = 0;
@@ -1019,6 +1010,8 @@ void Search::PopulateCommonIterationStats(classic::IterationStats* stats) {
       const auto m = m_evaluator.GetMUtility(edge, q);
       const auto q_plus_m = q + m;
       stats->edge_n.push_back(n);
+      stats->edge_wl.push_back(edge.GetWL(fpu));
+      stats->edge_d.push_back(edge.GetD(0.0f));
       if (n > 0 && edge.IsTerminal() && edge.GetWL(0.0f) > 0.0f) {
         stats->win_found = true;
       }
@@ -1688,6 +1681,7 @@ void SearchWorker::PickNodesToExtendTask(
   std::array<float, 256> current_score;
   std::array<int, 256> current_nstarted;
   auto& cur_iters = workspace->cur_iters;
+  std::array<float, 256> current_p_scale;
 
   Node::Iterator best_edge;
   Node::Iterator second_best_edge;
@@ -1768,14 +1762,32 @@ void SearchWorker::PickNodesToExtendTask(
           (full_path.size() % 2 == 0) ? odd_draw_score : even_draw_score;
       m_evaluator.SetParent(node);
       float visited_pol = 0.0f;
+      uint32_t leader_n = 0;
+      float leader_q = -2.0f;
       for (Node* child : node->VisitedNodes()) {
         int index = child->Index();
         visited_pol += child->GetP();
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
+        const uint32_t cn = child->GetN();
+        if (cn > leader_n) {
+          leader_n = cn;
+          leader_q = q;
+        }
       }
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      bool p_damped = false;
+      classic::ApplyPriorDamping(
+          params_, node, node->GetTotalVisits(), leader_n, leader_q, draw_score,
+          [](Node* child) { return child->GetP(); },
+          [&](int idx, float mult) {
+            if (!p_damped) {
+              std::fill_n(current_p_scale.begin(), max_needed, 1.0f);
+              p_damped = true;
+            }
+            current_p_scale[idx] *= mult;
+          });
       for (int i = 0; i < max_needed; i++) {
         if (current_util[i] == std::numeric_limits<float>::lowest()) {
           current_util[i] = fpu + m_evaluator.GetDefaultMUtility();
@@ -1789,6 +1801,10 @@ void SearchWorker::PickNodesToExtendTask(
       int cache_filled_idx = -1;
       int parent_max_limit = max_limit;
       int collision_left = cur_limit;
+      auto get_p = [&](int idx) {
+        const float p = cur_iters[idx].GetP();
+        return p_damped ? p * current_p_scale[idx] : p;
+      };
       while (cur_limit > 0) {
         // Perform UCT for current node.
         float best = std::numeric_limits<float>::lowest();
@@ -1812,7 +1828,7 @@ void SearchWorker::PickNodesToExtendTask(
           const float util = current_util[idx];
           if (idx > cache_filled_idx) {
             current_score[idx] =
-                cur_iters[idx].GetP() * puct_mult / (1 + nstarted) + util;
+                get_p(idx) * puct_mult / (1 + nstarted) + util;
             cache_filled_idx++;
           }
           if (is_root_node) {
@@ -1860,7 +1876,7 @@ void SearchWorker::PickNodesToExtendTask(
           if (best_without_u < second_best) {
             const auto n1 = current_nstarted[best_idx] + 1;
             estimated_visits_to_change_best = static_cast<int>(
-                std::max(1.0f, std::min(cur_iters[best_idx].GetP() * puct_mult /
+                std::max(1.0f, std::min(get_p(best_idx) * puct_mult /
                                                 (second_best - best_without_u) -
                                             n1 + 1,
                                         1e9f)));
@@ -1889,7 +1905,7 @@ void SearchWorker::PickNodesToExtendTask(
           Node* child_node = best_edge.GetOrSpawnNode(/* parent */ node);
           child_node->IncrementNInFlight(new_visits);
           current_nstarted[best_idx] += new_visits;
-          current_score[best_idx] = cur_iters[best_idx].GetP() * puct_mult /
+          current_score[best_idx] = get_p(best_idx) * puct_mult /
                                         (1 + current_nstarted[best_idx]) +
                                     current_util[best_idx];
           continue;
@@ -1912,7 +1928,7 @@ void SearchWorker::PickNodesToExtendTask(
             child_node->IncrementNInFlight(new_visits);
             current_nstarted[best_idx] += new_visits;
           }
-          current_score[best_idx] = cur_iters[best_idx].GetP() * puct_mult /
+          current_score[best_idx] = get_p(best_idx) * puct_mult /
                                         (1 + current_nstarted[best_idx]) +
                                     current_util[best_idx];
         } else {

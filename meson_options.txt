@@ -29,8 +29,8 @@ option('mkl_libdirs',
        description: 'Paths to MKL libraries')
 
 option('mkl_include',
-       type: 'array',
-       value: ['/opt/intel/mkl/include'],
+       type: 'string',
+       value: '/opt/intel/mkl/include',
        description: 'Paths to MKL libraries')
 
 option('dnnl_dir',
@@ -250,6 +250,11 @@ option('lc0',
        value: true,
        description: 'Build Lc0')
 
+option('lc0ex-runtime',
+       type: 'boolean',
+       value: false,
+       description: 'Build the lc0ex executable runtime')
+
 option('rescorer',
        type: 'boolean',
        value: false,
@@ -274,3 +279,13 @@ option('nvcc',
        type: 'boolean',
        value: true,
        description: 'Use nvcc: required for cuda, optional for onnx')
+
+option('corex',
+       type: 'boolean',
+       value: false,
+       description: 'Build the CUDA backend for Iluvatar CoreX (ivcore11) via clang++ -x ivcore')
+
+option('corex_root',
+       type: 'string',
+       value: '/usr/local/corex',
+       description: 'Iluvatar CoreX SDK root (clang++, headers, libs)')

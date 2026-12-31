@@ -126,9 +126,9 @@ __global__ void addBiasBatched_kernel(T* output, const T* input, const T* bias,
   float b[4];
 
   // Load from memory
-  const bool fp16 = std::is_same<half, T>::value;
-  if (fp16) {
-    half inp[4];
+  constexpr bool is_16bit = sizeof(T) == 2;
+  if constexpr (is_16bit) {
+    T inp[4];
     copyAs<uint2>(&inp[0], &input[tensorIndex]);
 #pragma unroll
     for (int i = 0; i < 4; i++) val[i] = (float)inp[i];
@@ -150,10 +150,10 @@ __global__ void addBiasBatched_kernel(T* output, const T* input, const T* bias,
   }
 
   // write to memory
-  if (fp16) {
-    half op[4];
+  if constexpr (is_16bit) {
+    T op[4];
 #pragma unroll
-    for (int i = 0; i < 4; i++) op[i] = (half)val[i];
+    for (int i = 0; i < 4; i++) op[i] = (T)val[i];
     copyAs<uint2>(&output[tensorIndex], &op[0]);
   } else {
     copyAs<uint4>(&output[tensorIndex], &val[0]);
@@ -225,9 +225,9 @@ __global__ void addBiasBatched_kernel(T* output, const T* input, const T* bias,
   float b[4];
 
   // Load from memory
-  const bool fp16 = std::is_same<half, T>::value;
-  if (fp16) {
-    half inp[4];
+  constexpr bool is_16bit = sizeof(T) == 2;
+  if constexpr (is_16bit) {
+    T inp[4];
     copyAs<uint2>(&inp[0], &input[tensorIndex]);
 #pragma unroll
     for (int i = 0; i < 4; i++) val[i] = (float)inp[i];
@@ -249,10 +249,10 @@ __global__ void addBiasBatched_kernel(T* output, const T* input, const T* bias,
   }
 
   // write to memory
-  if (fp16) {
-    half op[4];
+  if constexpr (is_16bit) {
+    T op[4];
 #pragma unroll
-    for (int i = 0; i < 4; i++) op[i] = (half)val[i];
+    for (int i = 0; i < 4; i++) op[i] = (T)val[i];
     copyAs<uint2>(&output[tensorIndex], &op[0]);
   } else {
     copyAs<uint4>(&output[tensorIndex], &val[0]);
@@ -352,7 +352,7 @@ void addBias_NCHW(T* c, T* a, T* b, int N, int C, int H, int W,
 template <typename dT, typename sT>
 __device__ dT readNCHW(const sT* input_tensor, int n, int c, int h, int w,
                        int Nin, int Cin, int H, int W) {
-  if (n >= Nin || c >= Cin) return 0;
+  if (n >= Nin || c >= Cin) return static_cast<dT>(0.0f);
 
   int index;
   index = n;
@@ -470,7 +470,7 @@ __global__ void expandPlanes_kernel_NHWC(T* output, const uint64_t* masks,
 
   uint64_t mask = masks[boardIndex * kInputPlanes + planeIndex];
 
-  T op = 0;
+  T op = static_cast<T>(0.0f);
   bool set = !!(mask & (1ull << sqIndex));
   if (set) {
     op = values[boardIndex * kInputPlanes + planeIndex];
@@ -502,7 +502,7 @@ __global__ void expandPlanes_kernel_NCHW(T* output, const uint64_t* masks,
   uint64_t mask = masks[planeIndex];
 
   int sqIndex = index & 0x3F;
-  T op[2] = {0, 0};
+  T op[2] = {static_cast<T>(0.0f), static_cast<T>(0.0f)};
 
   bool set = !!(mask & (1ull << sqIndex));
   if (set) {
@@ -793,9 +793,9 @@ __global__ void softmax_opt_64_kernel(T* output, const T* input,
   float ex[2];
 
   // Load from memory
-  const bool fp16 = std::is_same<half, T>::value;
-  if (fp16) {
-    half inp[2];
+  constexpr bool is_16bit = sizeof(T) == 2;
+  if constexpr (is_16bit) {
+    T inp[2];
     copyAs<int>(&inp[0], &input[index * 2]);
     x[0] = (float)inp[0];
     x[1] = (float)inp[1];
@@ -815,31 +815,29 @@ __global__ void softmax_opt_64_kernel(T* output, const T* input,
     x[0] += x[2];
     x[1] += x[3];
   }
-  if (fp16) {
+  if constexpr (std::is_same<half, T>::value) {
     // Guard against Inf from fp16 overflow.
     x[0] = clamp(x[0], -kTwiceHalfMax, kTwiceHalfMax);
     x[1] = clamp(x[1], -kTwiceHalfMax, kTwiceHalfMax);
   }
-  float threadMax = max(x[0], x[1]);
+  float threadMax = fmaxf(x[0], x[1]);
   float maxval = warpMax(threadMax);
-  maxval = subgroupBroadcast0(maxval);
 
-  ex[0] = exp(x[0] - maxval);
-  ex[1] = exp(x[1] - maxval);
+  ex[0] = __expf(x[0] - maxval);
+  ex[1] = __expf(x[1] - maxval);
 
   float threadSum = ex[0] + ex[1];
   float Sum = warpReduce(threadSum);
-  Sum = subgroupBroadcast0(Sum);
 
-  const float inv_sum = 1.0f / Sum;
+  const float inv_sum = __frcp_rn(Sum);
   ex[0] = ex[0] * inv_sum;
   ex[1] = ex[1] * inv_sum;
 
   // Store to memory
-  if (fp16) {
-    half op[2];
-    op[0] = (half)ex[0];
-    op[1] = (half)ex[1];
+  if constexpr (is_16bit) {
+    T op[2];
+    op[0] = (T)ex[0];
+    op[1] = (T)ex[1];
     copyAs<int>(&output[index * 2], &op[0]);
   } else {
     copyAs<uint2>(&output[index * 2], &ex[0]);
@@ -912,30 +910,47 @@ void Softmax(int N, int C, T* output, const T* input, const T* input2,
   ReportCUDAErrors(cudaGetLastError());
 }
 
-__device__ __forceinline__ float shared_sum_for_layer_norm(float x) {
-  // compute warp-wide sum
-  float s = warpReduce(x);
+// Block-wide reduction of a (sum, sum-of-squares) pair for layer_norm_kernel.
+// Replaces two calls to the old shared_sum_for_layer_norm() (mean pass +
+// variance pass = 4 barriers); this does both values in ONE butterfly plus a
+// single barrier. The y-dimension fold is done locally by every thread
+// (blockDim.y <= 16) instead of a write-then-reduce round, removing the
+// second barrier entirely.
+__device__ __forceinline__ void shared_sumsq_for_layer_norm(float x, float x2,
+                                                            float* sum_out,
+                                                            float* sumsq_out) {
+  // Warp-wide butterfly for both values; interleaving the two chains hides
+  // shuffle latency. Full butterfly leaves identical sums in all lanes.
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    x += warpShflXor(x, mask);
+    x2 += warpShflXor(x2, mask);
+  }
+  if (blockDim.y == 1) {
+    *sum_out = x;
+    *sumsq_out = x2;
+    return;
+  }
 
-  // warp-wide sums
-  // Max product of the two dimension for the below array is 16 (512/32), but
-  // we make each dimension 16 for simplicity. if shared memory capacity is the
-  // bottleneck (it's not), we can convert these to single dim array and
-  // dynamically index
+  // Max product of the two dimensions for the below arrays is 16 (512/32),
+  // but we make each dimension 16 for simplicity.
   __shared__ float sum[16][16];
+  __shared__ float sumsq[16][16];
 
-  // compute sum across C dimension using the warp wide partial sums
-  if (threadIdx.x == 0) sum[threadIdx.z][threadIdx.y] = s;
-  lc0SyncThreads();
-
-  if (threadIdx.x == 0 && threadIdx.y == 0) {
-    float cSum = 0;
-    for (int j = 0; j < blockDim.y; j++) cSum += sum[threadIdx.z][j];
-    sum[threadIdx.z][0] = cSum;
+  if (threadIdx.x == 0) {
+    sum[threadIdx.z][threadIdx.y] = x;
+    sumsq[threadIdx.z][threadIdx.y] = x2;
   }
   lc0SyncThreads();
 
-  // s now contains the sum across C dimension
-  return sum[threadIdx.z][0];
+  // Every thread folds the y partial sums locally — no second barrier needed.
+  float s = 0, s2 = 0;
+  for (int j = 0; j < blockDim.y; j++) {
+    s += sum[threadIdx.z][j];
+    s2 += sumsq[threadIdx.z][j];
+  }
+  *sum_out = s;
+  *sumsq_out = s2;
 }
 
 // Each thread processes 4 elements
@@ -948,14 +963,15 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
                                   ActivationFunction act) {
   int n = blockIdx.x * blockDim.z + threadIdx.z;
   int c = (threadIdx.y * 32 + threadIdx.x) * 16;
-  // An out-of-range row (n >= N) must NOT early-return: shared_sum_for_layer_norm
-  // calls lc0SyncThreads(), and on a 64-lane wavefront two threadIdx.z rows share
-  // one wavefront, so returning the padding row while its partner survives is a
-  // partial-wavefront barrier -> GPU fault on AMD (it is benign on NVIDIA only
-  // because whole 32-lane warps exit). Instead fold it into oobThread so the
-  // padding row skips every load/store (each guarded by !oobThread) yet still
-  // reaches both barriers. Padding rows own their own sum[threadIdx.z] slot, so
-  // valid rows are never corrupted. Arch-unified: identical results on NVIDIA.
+  // An out-of-range row (n >= N) must NOT early-return:
+  // shared_sumsq_for_layer_norm calls lc0SyncThreads(), and on a 64-lane
+  // wavefront two threadIdx.z rows share one wavefront, so returning the
+  // padding row while its partner survives is a partial-wavefront barrier ->
+  // GPU fault on AMD (it is benign on NVIDIA only because whole 32-lane warps
+  // exit). Instead fold it into oobThread so the padding row skips every
+  // load/store (each guarded by !oobThread) yet still reaches both barriers.
+  // Padding rows own their own sum[threadIdx.z] slot, so valid rows are never
+  // corrupted. Arch-unified: identical results on NVIDIA.
   bool oobThread = (c >= C) || (n >= N);
   if (n >= N) n = N - 1;  // keep index arithmetic in-bounds; loads are guarded
 
@@ -965,11 +981,11 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
   float val[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   float oth[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
-  const bool fp16 = std::is_same<half, T>::value;
+  constexpr bool is_16bit = sizeof(T) == 2;
   if (!oobThread) {
     // Load from memory (16 elements a time)
-    if (fp16) {
-      half inp[8];
+    if constexpr (is_16bit) {
+      T inp[8];
       copyAs<uint4>(&inp[0], &input[tensorIndex]);
       for (int i = 0; i < 8; i++) val[i] = (float)inp[i];
       copyAs<uint4>(&inp[0], &input[tensorIndex + 8]);
@@ -995,8 +1011,8 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
   if (!oobThread) {
     if (skip != nullptr) {
       // Load from memory (16 elements a time)
-      if (fp16) {
-        half inp[8];
+      if constexpr (is_16bit) {
+        T inp[8];
         copyAs<uint4>(&inp[0], &skip[tensorIndex]);
         for (int i = 0; i < 8; i++) oth[i] = (float)inp[i];
         copyAs<uint4>(&inp[0], &skip[tensorIndex + 8]);
@@ -1010,39 +1026,37 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
     }
   }
 
-  // 1. Compute mean
-  float s = 0;
-  if (!oobThread)
+  // 1+2. Compute mean and variance in a single pass (sum + sum of squares),
+  // using one block-wide reduction instead of two.
+  float s = 0, s2 = 0;
+  if (!oobThread) {
     if (skip != nullptr) {
       for (int i = 0; i < 16; i++) {
         val[i] = activate(val[i], act) * alpha + oth[i];
         s += val[i];
+        s2 += val[i] * val[i];
       }
     } else {
       for (int i = 0; i < 16; i++) {
         val[i] = activate(val[i], act) * alpha;
         s += val[i];
+        s2 += val[i] * val[i];
       }
     }
+  }
 
-  s = shared_sum_for_layer_norm(s);
-  float mean = s / C;
-
-  // 2. Compute varience
-  s = 0;
-  if (!oobThread)
-    for (int i = 0; i < 16; i++) {
-      float d = val[i] - mean;
-      float d_sq = d * d;
-      s += d_sq;
-    }
-  s = shared_sum_for_layer_norm(s);
-  float var = s / C;
+  float rowSum, rowSqSum;
+  shared_sumsq_for_layer_norm(s, s2, &rowSum, &rowSqSum);
+  float mean = rowSum / C;
+  // E[x^2] - mean^2 with fp32 accumulation: the cancellation error is a few
+  // ulps of mean^2, far below half-precision output resolution for LN inputs
+  // of this magnitude. Clamp guards against negative rounding artifacts.
+  float var = fmaxf(rowSqSum / C - mean * mean, 0.0f);
 
   if (!oobThread) {
     // Load from memory (16 elements a time)
-    if (fp16) {
-      half inp[8];
+    if constexpr (is_16bit) {
+      T inp[8];
       copyAs<uint4>(&inp[0], &gammas[biasIndex]);
       for (int i = 0; i < 8; i++) oth[i] = (float)inp[i];
       copyAs<uint4>(&inp[0], &gammas[biasIndex + 8]);
@@ -1056,17 +1070,16 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
   }
 
   // 3. Normalize
+  const float inv_std = rsqrtf(var + ep);
+#pragma unroll
   for (int i = 0; i < 16; i++) {
-    float d = val[i] - mean;
-    float norm = d / sqrt(var + ep);
-    float op = norm * oth[i];
-    val[i] = op;
+    val[i] = (val[i] - mean) * inv_std * oth[i];
   }
 
   if (!oobThread) {
     // Load from memory (16 elements a time)
-    if (fp16) {
-      half inp[8];
+    if constexpr (is_16bit) {
+      T inp[8];
       copyAs<uint4>(&inp[0], &betas[biasIndex]);
       for (int i = 0; i < 8; i++) oth[i] = (float)inp[i];
       copyAs<uint4>(&inp[0], &betas[biasIndex + 8]);
@@ -1085,11 +1098,11 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
 
   if (!oobThread) {
     // Write to memory
-    if (fp16) {
-      half op[8];
-      for (int i = 0; i < 8; i++) op[i] = (half)val[i];
+    if constexpr (is_16bit) {
+      T op[8];
+      for (int i = 0; i < 8; i++) op[i] = (T)val[i];
       copyAs<uint4>(&output[tensorIndex], &op[0]);
-      for (int i = 0; i < 8; i++) op[i] = (half)val[i + 8];
+      for (int i = 0; i < 8; i++) op[i] = (T)val[i + 8];
       copyAs<uint4>(&output[tensorIndex + 8], &op[0]);
     } else {
       copyAs<uint4>(&output[tensorIndex], &val[0]);
@@ -1144,54 +1157,34 @@ __global__ void promotion_logits_kernel(int C, T* output, const T* keys,
 
   int threadInGroup = threadIdx.y * 24 + threadIdx.x;
 
-  // phase 1 : compute promotion_offsets by multiplying keys and ppo matrices
+  // Phase 1: cooperatively compute the 4x8 promotion-offset matrix. The 192
+  // threads form 32 groups of 6 workers, one group per output dot product.
   const T* keys_start =
       keys + n * 64 * C + C * 56;  // we are interested only in last 8 out of 64
                                    // 'rows' of keys matrix
-  __shared__ float promotion_offsets[4][8];
+  constexpr int kPromotionOffsets = 4 * 8;
+  constexpr int kWorkersPerOffset = 6;
+  __shared__ float promotion_partials[kPromotionOffsets][kWorkersPerOffset];
 
-  // only 32 threads out of 192 in the group are active in this phase, and each
-  // thread computes one element of the promotion_offsets matrix
-  // TODO: opt idea1, can use more threads to reduce the length of the loop for
-  // the matrix multiply (do parallel reduction of partial sums later)
-  //       opt idea2, the below loop for matrix mul has very poor memory access
-  //       pattern, can do the loop over 32, and do parallel reductions
-  if (threadInGroup < 32) {
-    int x = threadInGroup % 4;
-    int y = threadInGroup / 4;
+  const int offset = threadInGroup / kWorkersPerOffset;
+  const int worker = threadInGroup % kWorkersPerOffset;
+  const int ppo_row = offset % 4;
+  const int keys_row = offset / 4;
 
-    float S = 0;
-    for (int i = 0; i < C;
-         i++) {  // TODO: modify to loop over 32 instead of C (doing parallel
-                 // reductions for the 32 sums)
-      float a = (float)keys_start[y * C + i];
-      float b =
-          (float)ppo[x * C + i];  // weight matrix is transposed (col major)
-      S += a * b;
-    }
-
-    // write the product (promotion_offsets) in shared memory
-    promotion_offsets[x][y] = S;
+  float partial = 0;
+  for (int i = worker; i < C; i += kWorkersPerOffset) {
+    const float a = (float)keys_start[keys_row * C + i];
+    const float b = (float)ppo[ppo_row * C + i];
+    partial += a * b;
   }
+  // This layout makes the 192 worker writes contiguous in linear thread order.
+  promotion_partials[offset][worker] = partial;
 
   lc0SyncThreads();
 
-  // phase 2: add the last "row" to the other 3
-  // #knight offset is added to the other three
-  // promotion_offsets = promotion_offsets[:, :3, :] + promotion_offsets[:, 3:4,
-  // :]
-  // Only 24 threads in the group are active in this phase
-  if (threadInGroup < 32) {
-    int x = threadInGroup % 4;
-    int y = threadInGroup / 4;
-    if (x < 3) {
-      promotion_offsets[x][y] += promotion_offsets[3][y];
-    }
-  }
-
-  lc0SyncThreads();
-
-  // phase 3: add 8x8 chunk of policy_attn_logits matrix to promotion offsets
+  // Add the knight offset while consuming the promotion offsets, avoiding a
+  // separate shared-memory update phase and block-wide synchronization.
+  // Then add the 8x8 chunk of policy_attn_logits to the resulting offsets.
   //          the output is 3x8x8 (written as 8 * 24)
   // All threads are active in this phase and they compute one element each
   int w = x / 3;
@@ -1201,7 +1194,16 @@ __global__ void promotion_logits_kernel(int C, T* output, const T* keys,
   // 7 to rank 8
   float n_promo_logit =
       (float)policy_attn_logits[n * output_stride + (48 + y) * 64 + (56 + w)];
-  float promo_offset = promotion_offsets[c][w];
+  const int promotion_offset = w * 4 + c;
+  const int knight_offset = w * 4 + 3;
+  float promotion_sum = 0;
+  float knight_sum = 0;
+#pragma unroll
+  for (int i = 0; i < kWorkersPerOffset; i++) {
+    promotion_sum += promotion_partials[promotion_offset][i];
+    knight_sum += promotion_partials[knight_offset][i];
+  }
+  float promo_offset = promotion_sum + knight_sum;
 
   float op = n_promo_logit + promo_offset;
 
@@ -1720,5 +1722,112 @@ template void genOffsetPointers<half>(half** offsets, int heads, int max_batch,
                                       int depth, int d_model, half* k, half* q,
                                       half* b1, half* v, half* b2,
                                       cudaStream_t stream);
+
+#if LC0_CUDA_BF16_SUPPORTED
+template void copyTypeConverted<__nv_bfloat16, float>(__nv_bfloat16* op,
+                                                      float* ip, int N,
+                                                      cudaStream_t stream);
+template void copyTypeConverted<float, __nv_bfloat16>(float* op,
+                                                      __nv_bfloat16* ip, int N,
+                                                      cudaStream_t stream);
+template void copyTypeConverted<__nv_bfloat16, __nv_bfloat16>(
+    __nv_bfloat16* op, __nv_bfloat16* ip, int N, cudaStream_t stream);
+
+template void batchNorm<__nv_bfloat16>(
+    __nv_bfloat16* output, const __nv_bfloat16* input,
+    const __nv_bfloat16* skipInput, int N, int C, int H, int W, float* means,
+    float* var_multipliers, ActivationFunction activation,
+    cudaStream_t stream);
+
+template void addVectors<__nv_bfloat16>(
+    __nv_bfloat16* c, __nv_bfloat16* a, __nv_bfloat16* b, int size, int asize,
+    int bsize, ActivationFunction act, cudaStream_t stream);
+
+template void addVectorsHNC_NHC<__nv_bfloat16>(__nv_bfloat16* a,
+                                               __nv_bfloat16* b, int N, int H,
+                                               int C, cudaStream_t stream);
+
+template void addBiasBatched<__nv_bfloat16>(
+    __nv_bfloat16* output, const __nv_bfloat16* input,
+    const __nv_bfloat16* bias, int Batch, int N, int C,
+    ActivationFunction activation, cudaStream_t stream);
+
+template void addBiasBatched<__nv_bfloat16>(
+    __nv_bfloat16* output, const __nv_bfloat16* input,
+    const __nv_bfloat16* bias, int Batch, int N, int C, int Nstride,
+    ActivationFunction activation, cudaStream_t stream);
+
+template void addBias_NCHW<__nv_bfloat16>(
+    __nv_bfloat16* c, __nv_bfloat16* a, __nv_bfloat16* b, int N, int C, int H,
+    int W, ActivationFunction activation, cudaStream_t stream);
+
+template void globalAvgPool<__nv_bfloat16>(
+    int N, int C, __nv_bfloat16* output, const __nv_bfloat16* input,
+    const __nv_bfloat16* prevLayerBias, bool nhwc, cudaStream_t stream);
+
+template void expandPlanes_NHWC<__nv_bfloat16>(__nv_bfloat16* output,
+                                               const uint64_t* masks,
+                                               const __nv_bfloat16* values,
+                                               int n, cudaStream_t stream);
+
+template void expandPlanes_NCHW<__nv_bfloat16>(__nv_bfloat16* output,
+                                               const uint64_t* masks,
+                                               const __nv_bfloat16* values,
+                                               int n, cudaStream_t stream);
+
+template void globalScale<__nv_bfloat16>(
+    int N, int C, __nv_bfloat16* output, const __nv_bfloat16* input,
+    const __nv_bfloat16* scaleBias, const __nv_bfloat16* prevLayerBias,
+    bool nhwc, ActivationFunction activation, cudaStream_t stream);
+
+template void PolicyMap<__nv_bfloat16>(
+    int N, __nv_bfloat16* output, const __nv_bfloat16* input,
+    const short* indices, int inputSize, int usedSize, int outputSize,
+    cudaStream_t stream);
+
+template void Softmax<__nv_bfloat16>(int N, int C, __nv_bfloat16* output,
+                                     const __nv_bfloat16* input,
+                                     const __nv_bfloat16* input2,
+                                     cudaStream_t stream);
+
+template void LayerNorm<__nv_bfloat16>(int N, int C, __nv_bfloat16* output,
+                                       const __nv_bfloat16* input,
+                                       const __nv_bfloat16* bias,
+                                       const __nv_bfloat16* skip,
+                                       const __nv_bfloat16* gammas,
+                                       const __nv_bfloat16* betas, float ep,
+                                       float alpha, ActivationFunction act,
+                                       cudaStream_t stream);
+
+template void ComputePromotionLogits<__nv_bfloat16>(
+    int N, int C, __nv_bfloat16* output, const __nv_bfloat16* keys,
+    const __nv_bfloat16* ppo, const __nv_bfloat16* policy_attn_logits,
+    cudaStream_t stream);
+
+template void convertNCHWtoNHWC<__nv_bfloat16, float>(
+    __nv_bfloat16* output_tensor, const float* input_tensor, int Nin, int Cin,
+    int Nout, int Cout, int H, int W, cudaStream_t stream);
+
+template void convertNCHWtoNHWC<__nv_bfloat16, __nv_bfloat16>(
+    __nv_bfloat16* output_tensor, const __nv_bfloat16* input_tensor, int Nin,
+    int Cin, int Nout, int Cout, int H, int W, cudaStream_t stream);
+
+template void inputPreprocessForAttentionBody<__nv_bfloat16>(
+    __nv_bfloat16* output, const __nv_bfloat16* input,
+    const __nv_bfloat16* encoding, int N, int input_size, int encoding_size,
+    bool is_pe_dense_embedding, cudaStream_t stream);
+
+template void applyInputGating<__nv_bfloat16>(__nv_bfloat16* output,
+                                             const __nv_bfloat16* input,
+                                             const __nv_bfloat16* mult,
+                                             const __nv_bfloat16* add, int N,
+                                             int C, int output_size,
+                                             cudaStream_t stream);
+
+template void genOffsetPointers<__nv_bfloat16>(
+    __nv_bfloat16** offsets, int heads, int max_batch, int depth, int d_model,
+    __nv_bfloat16* k, __nv_bfloat16* q, __nv_bfloat16* b1, __nv_bfloat16* v,
+    __nv_bfloat16* b2, cudaStream_t stream);
+#endif
 }  // namespace cudnn_backend
 }  // namespace lczero

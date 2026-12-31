@@ -16,7 +16,7 @@
 
 project('lc0', 'cpp',
         default_options : ['cpp_std=c++20', 'b_ndebug=if-release', 'warning_level=3', 'b_lto=true', 'b_vscrt=mt'],
-        meson_version: '>=0.60')
+        meson_version: '>=0.61')
 
 fs = import('fs')
 
@@ -115,13 +115,34 @@ elif get_option('malloc') != ''
   deps += cc.find_library(get_option('malloc'), required: true)
 endif
 
-# ONNX and HLO protobufs.
+# ONNX, HLO, and neural executable protobufs.
 onnx_pb = gen.process('proto/onnx.proto',
   preserve_path_from : meson.current_source_dir())
 files += onnx_pb
 
 files += gen.process('proto/hlo.proto',
   preserve_path_from : meson.current_source_dir())
+
+if get_option('lc0ex-runtime')
+  files += gen.process('proto/lc0ex.proto',
+    preserve_path_from : meson.current_source_dir())
+  files += gen.process('proto/lc0ex_metadata.proto',
+    preserve_path_from : meson.current_source_dir())
+
+  cu_driver = cc.find_library('cuda', dirs: get_option('cudnn_libdirs'),
+                              required: true)
+  deps += cu_driver
+
+  foreach d : get_option('cudnn_include')
+    if fs.is_dir(d)
+      includes += include_directories(d, is_system: true)
+    endif
+  endforeach
+
+  files += 'src/neural/backends/lc0ex-cuda/runtime/lc0ex_cuda.cc'
+  files += 'src/neural/backends/lc0ex-cuda/network_lc0ex_cuda.cc'
+  has_backends = true
+endif
 
 #############################################################################
 ## Main files
@@ -178,6 +199,7 @@ files += [
   'src/neural/xla/xla_tensor.cc',
   'src/search/classic/params.cc',
   'src/search/classic/search.cc',
+  'src/search/classic/stoppers/adaptive.cc',
   'src/search/classic/stoppers/alphazero.cc',
   'src/search/classic/stoppers/common.cc',
   'src/search/classic/stoppers/factory.cc',
@@ -209,7 +231,7 @@ files += [
 includes += include_directories('src')
 
 deps += dependency('absl_flat_hash_map', 'absl', modules:['absl::flat_hash_map'],
-                   include_type: 'system',
+                   include_type: 'system', version: '>=20220623',
                    fallback: ['abseil-cpp', 'absl_container_dep'],
                    default_options : ['warning_level=0', 'cpp_std=c++20'])
 
@@ -278,13 +300,12 @@ if get_option('build_backends')
   if get_option('blas')
     if get_option('mkl') and mkl_lib.found()
       mkl_inc = get_option('mkl_include')
-      if run_command('scripts/checkdir.py', mkl_inc, check : false).returncode() == 0
+      if fs.is_dir(mkl_inc)
         includes += include_directories(mkl_inc)
       endif
-      if cc.has_header('mkl.h')
-        add_project_arguments(['-DUSE_MKL', '-DUSE_BLAS'], language : 'cpp')
-        deps += [ mkl_lib ]
-      endif
+      cc.has_header('mkl.h', required: true, include_directories: includes)
+      add_project_arguments(['-DUSE_MKL', '-DUSE_BLAS'], language : 'cpp')
+      deps += [ mkl_lib ]
 
     elif get_option('dnnl') and dnnl_lib.found()
       add_project_arguments(['-DUSE_DNNL', '-DUSE_BLAS'], language : 'cpp')
@@ -337,7 +358,7 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.obj', '@BASENAME@_sse4.obj',
                           '@BASENAME@_avx.obj', '@BASENAME@_avx2.obj',
-                          '@BASENAME@_avx512knl.obj', '@BASENAME@_avx512skx.obj' ]
+                          '@BASENAME@_avx512skx.obj' ]
         endif
       else
         ispc_extra_args += ['--pic']
@@ -345,10 +366,10 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.o', '@BASENAME@_sse4.o',
                           '@BASENAME@_avx.o', '@BASENAME@_avx2.o',
-                          '@BASENAME@_avx512knl.o', '@BASENAME@_avx512skx.o' ]
+                          '@BASENAME@_avx512skx.o' ]
         endif
       endif
-      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512knl-i32x16,avx512skx-i32x16'
+      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512skx-i32x16'
 
       if host_machine.system() == 'android'
         ispc_extra_args += ['--target-os=android']
@@ -470,7 +491,7 @@ if get_option('build_backends')
     cuda_includes = []
     cuda_cxxargs = []
     foreach d : get_option('cudnn_include')
-      if run_command('scripts/checkdir.py', d, check : false).returncode() == 0
+      if fs.is_dir(d)
         cuda_includes += include_directories(d, is_system: true)
       endif
     endforeach
@@ -611,6 +632,53 @@ if get_option('build_backends')
     has_backends = true
   endif
 
+  ## ~~~~~~~~~~~~~~~~~
+  ## CoreX (ivcore11)
+  ## ~~~~~~~~~~~~~~~~~
+  # Iluvatar CoreX ships no nvcc; its CUDA frontend is clang++ (-x ivcore).
+  # A single fixed target needs no arch/std probing, so this block is
+  # self-contained and independent of the nvcc logic above.
+  if get_option('corex')
+    if get_option('nvcc')
+      error('The corex (Iluvatar CoreX) and nvcc CUDA backends are mutually ' +
+            'exclusive; build the CoreX backend with -Dcorex=true -Dnvcc=false.')
+    endif
+    corex_root = get_option('corex_root')
+    corex_clang = find_program(corex_root / 'bin' / 'clang++', required : true)
+    corex_lib = corex_root / 'lib64'
+
+    cx_blas = cc.find_library('cublas', dirs : corex_lib, required : true)
+    cx_dart = cc.find_library('cudart', dirs : corex_lib, required : true)
+
+    corex_args = ['-x', 'ivcore', '--cuda-path=' + corex_root,
+                  '--cuda-gpu-arch=ivcore11', '-Wno-unknown-cuda-version',
+                  '-fPIC', '-std=c++20',
+                  '-I', meson.current_source_dir() / 'src',
+                  '-I', corex_root / 'include']
+    corex_cmd = [corex_clang, corex_args, '-c', '@INPUT@', '-o', '@OUTPUT@']
+
+    deps += [cx_blas, cx_dart]
+    includes += include_directories('src/neural/backends/cuda/')
+    includes += include_directories(corex_root / 'include', is_system : true)
+    files += ['src/neural/backends/cuda/layers.cc',
+              'src/neural/backends/cuda/network_cuda.cc']
+
+    files += custom_target('corex fp32 code',
+      input : 'src/neural/backends/cuda/common_kernels.cu',
+      output : '@BASENAME@.o',
+      depend_files : 'src/neural/backends/cuda/winograd_helper.inc',
+      command : corex_cmd)
+
+    files += custom_target('corex fp16 code',
+      input : 'src/neural/backends/cuda/fp16_kernels.cu',
+      output : '@BASENAME@.o',
+      depend_files : 'src/neural/backends/cuda/winograd_helper.inc',
+      command : corex_cmd)
+
+    has_backends = true
+    message('CoreX (ivcore11): building CUDA backend with clang++ -x ivcore')
+  endif
+
   ## ~~~~~
   ## ROCm / HIP
   ## ~~~~~
@@ -623,11 +691,11 @@ if get_option('build_backends')
     hipcc = find_program('hipcc', '/opt/rocm/bin/hipcc', required: true)
 
     hip_libdirs = get_option('hip_libdirs')
-    hip_args = []
+    hip_args = ['-D__HIP_PLATFORM_AMD__']
     hip_includes = []
     hip_deps = []
     foreach hip_include : get_option('hip_include')
-      if run_command('scripts/checkdir.py', hip_include, check : false).returncode() == 0
+      if fs.is_dir(hip_include)
         hip_includes += include_directories(hip_include, is_system: true)
         hip_args += '-I' + hip_include
       endif
@@ -837,17 +905,34 @@ if get_option('build_backends')
 
       if get_option('sycl') == 'l0'
         message('Building SYCL for the L0 backend')
+        # One device image per kernel: the GPU driver compiles an image the
+        # first time one of its kernels runs, so it compiles only those used.
+        add_project_link_arguments('-fsycl-device-code-split=per_kernel', language : 'cpp')
         add_project_arguments('-DMKL_ILP64', language : 'cpp')
-        deps += cc.find_library('mkl_sycl', required: true)
+        # oneapi/mkl.hpp is not always found in the default icx headers.
+        mkl_include = get_option('mkl_include')
+        if fs.is_dir(mkl_include)
+          includes += include_directories(mkl_include)
+        endif
+        cc.has_header('oneapi/mkl.hpp', required: true, include_directories: includes)
+        # Various sycl versions ship with different libraries.
+        mkl_sycl_dep = cc.find_library('mkl_sycl_blas_dll', required: false)
+        if not mkl_sycl_dep.found()
+          mkl_sycl_dep = cc.find_library('mkl_sycl', required: false)
+          if not mkl_sycl_dep.found()
+            mkl_sycl_dep = cc.find_library('mkl_sycl_dll', required: true)
+          endif
+        endif
+        deps += mkl_sycl_dep
         deps += cc.find_library('mkl_intel_ilp64', required: true)
         deps += cc.find_library('mkl_sequential', required: true)
         deps += cc.find_library('mkl_core', required: true)
         deps += cc.find_library('OpenCL', required: true)
       elif get_option('sycl') == 'amd'
         hip_libdirs = get_option('hip_libdirs')
-        hip_args = []
+        hip_args = ['-D__HIP_PLATFORM_AMD__']
         foreach hip_include : get_option('hip_include')
-          if run_command('scripts/checkdir.py', hip_include, check : false).returncode() == 0
+          if fs.is_dir(hip_include)
             includes += include_directories(hip_include, is_system: true)
             hip_args += '-I' + hip_include
           endif
@@ -959,7 +1044,7 @@ endif
     nvtx_includes = get_option('cudnn_include')
     nvtx_header_found = false
     foreach d : nvtx_includes
-      if run_command('scripts/checkdir.py', d, check : false).returncode() == 0
+      if fs.is_dir(d)
         if cc.has_header('nvtx3/nvtx3.hpp', args: '-I' + d)
           includes += include_directories(d)
           nvtx_header_found = true
@@ -998,7 +1083,8 @@ if not get_option('f16c')
   add_project_arguments('-DNO_F16C', language : 'cpp')
 endif
 
-if cc.has_type('_Float16')
+# icx on Windows can emit unresolved __truncdfhf2 calls for _Float16.
+if cc.get_id() != 'intel-llvm-cl' and cc.has_type('_Float16')
   add_project_arguments('-DHAS_FLOAT16', language : 'cpp')
 endif
 
@@ -1119,11 +1205,25 @@ if get_option('gtest')
     dependencies: [gtest]
   ), args: '--gtest_output=xml:encoder.xml', timeout: 90)
 
+  test('DemuxTest',
+    executable('network_demux_test',
+               'src/neural/backends/network_demux_test.cc',
+               'src/neural/backends/network_demux.cc', pb_files,
+    include_directories: includes, link_with: lc0_lib, dependencies: gtest),
+    args: '--gtest_output=xml:network_demux.xml', timeout: 90)
+
   test('EngineTest',
     executable('engine_test', 'src/engine_test.cc', 'src/engine.cc',
                'src/neural/memcache.cc', pb_files,
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, gmock]),
     args: '--gtest_output=xml:engine_test.xml', timeout: 90)
+
+  test('InstamoveTest',
+    executable('instamove_test', 'src/search/instamove/instamove_test.cc',
+               'src/search/instamove/instamove.cc', 'src/search/register.cc',
+               pb_files,
+    include_directories: includes, link_with: lc0_lib, dependencies: gtest),
+    args: '--gtest_output=xml:instamove_test.xml', timeout: 90)
 endif
 
 
@@ -1155,6 +1255,7 @@ if get_option('python_bindings')
     ] + files,
     include_directories: [includes],
     dependencies: [cpython, pybind11_dep] + deps,
+    objects: backend_objects,
     cpp_args: ['-fvisibility=hidden'],
     subdir: 'lczero',
     install: true)
